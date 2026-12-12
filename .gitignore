@@ -1,0 +1,22 @@
+
+# Python environment
+rag_env/
+venv/
+__pycache__/
+*.py[cod]
+
+# API keys
+.env
+.streamlit/secrets.toml
+
+# Local database
+chroma_db/
+
+# Experimental files
+experiments/
+
+# Private PDF files
+data/
+
+# IDE files
+.vscode/
