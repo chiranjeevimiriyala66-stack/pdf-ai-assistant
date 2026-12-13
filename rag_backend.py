@@ -1,10 +1,20 @@
+
 import streamlit as st
 import os
-
 import chromadb
+
 from dotenv import load_dotenv
 from google import genai
 from sentence_transformers import SentenceTransformer
+
+from hybrid_search import (
+    create_bm25_index,
+    bm25_search,
+    reciprocal_rank_fusion
+)
+
+from reranker import rerank_chunks
+
 
 # 1. Load API key
 load_dotenv()
@@ -14,7 +24,7 @@ api_key = os.getenv("GEMINI_API_KEY")
 if not api_key:
     try:
         api_key = st.secrets["GEMINI_API_KEY"]
-    except (KeyError, FileNotFoundError):
+    except Exception:
         api_key = None
 
 if not api_key:
@@ -69,54 +79,107 @@ def rewrite_query(question, chat_history):
 # 5. Main RAG function
 def get_answer(question, chat_history, collection):
 
-    # Rewrite question
+    # STEP 1: Rewrite question
     rewritten_question = rewrite_query(
         question,
         chat_history
     )
 
-    # Generate question embedding
-    question_embedding = model.encode(rewritten_question)
+    print("\nRewritten Question:", rewritten_question)
 
-    # Retrieve relevant chunks from uploaded PDF
+
+    # STEP 2: Check available chunks
     total_chunks = collection.count()
 
     if total_chunks == 0:
         return "No text chunks are available in this PDF."
 
-    results = collection.query(
-        query_embeddings=[question_embedding.tolist()],
-        n_results=min(5, total_chunks)
+
+    # STEP 3: Get all chunks from ChromaDB
+    all_data = collection.get(
+        include=["documents"]
     )
 
-    retrieved_chunks = results["documents"][0]
-    distances = results["distances"][0]
+    all_chunks = all_data["documents"]
 
-    print("\n===== RETRIEVAL EVALUATION =====")
 
-    for i, chunk in enumerate(retrieved_chunks):
+    # STEP 4: VECTOR SEARCH
+    question_embedding = model.encode(rewritten_question)
 
-        print(f"\nChunk {i+1}:")
-        print(chunk)
+    vector_results = collection.query(
+        query_embeddings=[question_embedding.tolist()],
+        n_results=min(10, total_chunks)
+    )
 
-        print("Distance:", distances[i])
+    vector_chunks = vector_results["documents"][0]
+
+
+    # STEP 5: BM25 KEYWORD SEARCH
+    bm25 = create_bm25_index(all_chunks)
+
+    keyword_results = bm25_search(
+        rewritten_question,
+        bm25,
+        all_chunks,
+        top_k=10
+    )
+
+
+    # STEP 6: COMBINE USING RRF
+    hybrid_results = reciprocal_rank_fusion(
+        vector_chunks,
+        keyword_results,
+        top_k=10
+    )
+
+
+    # STEP 7: RERANK USING CROSS-ENCODER
+    candidate_chunks = [
+        result["chunk"]
+        for result in hybrid_results
+    ]
+
+    reranked_results = rerank_chunks(
+        rewritten_question,
+        candidate_chunks,
+        top_k=5
+    )
+
+    retrieved_chunks = [
+        result["chunk"]
+        for result in reranked_results
+    ]
+
+
+    # STEP 8: DISPLAY RERANKING EVALUATION
+    print("\n===== RERANKING EVALUATION =====")
+
+    for i, result in enumerate(reranked_results):
+
+        print(f"\nRank {i+1}:")
+        print(result["chunk"])
+        print("Reranker Score:", result["score"])
 
     print("\n===== END EVALUATION =====")
 
-    # Check retrieval result
+
+    # STEP 9: CHECK RETRIEVAL RESULTS
     if not retrieved_chunks:
         return "Relevant information was not found in this PDF."
 
-    # Prepare PDF context
+
+    # STEP 10: PREPARE PDF CONTEXT
     context = "\n\n".join(retrieved_chunks)
 
-    # Prepare conversation history
+
+    # STEP 11: PREPARE CONVERSATION HISTORY
     history = ""
 
     for message in chat_history:
         history += f"{message['role']}: {message['content']}\n"
 
-    # Final prompt
+
+    # STEP 12: FINAL PROMPT
     prompt = f"""
     You are a helpful PDF question-answering assistant.
 
@@ -142,7 +205,8 @@ def get_answer(question, chat_history, collection):
     {question}
     """
 
-    # Generate answer using Gemini
+
+    # STEP 13: GENERATE ANSWER USING GEMINI
     response = client_gemini.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt
